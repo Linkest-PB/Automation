@@ -230,6 +230,183 @@ jobs:
               print(f"[git] {repo}: SHALLOW snapshot (depth=1, no history)")
           PY
 
+      # -----------------------------------------------------------------------
+      # Repository settings snapshot.
+      # Pulls every publicly readable Settings-page surface into settings/ under
+      # each repo dir so it rides along in the per-repo tar.gz:
+      #   repo.json            repository metadata (default branch, description,
+      #                        topics, feature flags, visibility, homepage, ...)
+      #   branches.json        branch list (incl. protected flag)
+      #   branch_protection/<branch>.json  legacy per-branch protection rules
+      #   rulesets.json       repository rulesets (incl. inherited org rulesets)
+      #   environments.json   deployment environments + protection rules
+      #   webhooks.json       repository webhooks (URL, events, active, content_type)
+      #   deploy_keys.json    deploy keys (title, read_only, verified)
+      #   collaborators.json  direct collaborators + permission level
+      #   teams.json          team -> repository permission grants
+      #   actions_permissions.json  Actions workflow permissions / allowed actions
+      #   variables.json      repository Actions variables (names + values)
+      #   environments/<env>/secrets.json   env SECRET metadata (names only)
+      #   environments/<env>/variables.json  env VARIABLES (names + values)
+      #
+      # LIMITS (GitHub platform, not a script omission):
+      #   - Secret VALUES (repo/org/env secrets) are never returned by the API;
+      #     only names/metadata are captured. Secrets must be kept offline.
+      #   - Webhook secret values are never returned; only URL/events/active.
+      #
+      # Every endpoint is best-effort: a 404 (absent) or 403 (no permission)
+      # logs a note and continues; it never aborts the whole backup.
+      # -----------------------------------------------------------------------
+      - name: Snapshot repository settings (branch protection, rulesets, hooks, ...)
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, json, subprocess, glob, urllib.parse
+
+          token = os.environ["BACKUP_TOKEN"]
+          org = os.environ["TARGET_ORG"]
+
+          root = "./raw/repositories"
+          if not os.path.isdir(root):
+              root = "./raw"
+
+          # Resolve real repo names via the API so we only touch real repos.
+          listing = subprocess.check_output(
+              ["gh", "api", f"orgs/{org}/repos?per_page=100&type=all",
+               "--jq", ".[].name"], text=True,
+              env={**os.environ, "GH_TOKEN": token})
+          repo_names = {n.strip() for n in listing.splitlines() if n.strip()}
+          repo_dirs = [d for d in glob.glob(os.path.join(root, "*"))
+                       if os.path.isdir(d) and os.path.basename(d) in repo_names]
+
+          def api(path, dest_dir, fname, paginate=False):
+              """GET a GitHub API path, save pretty JSON to dest_dir/fname.
+              Returns True on success, False on any error (logged, non-fatal)."""
+              os.makedirs(dest_dir, exist_ok=True)
+              try:
+                  if paginate:
+                      out = subprocess.check_output(
+                          ["gh", "api", "--paginate", path],
+                          stderr=subprocess.DEVNULL, text=True,
+                          env={**os.environ, "GH_TOKEN": token})
+                      # --paginate concatenates JSON arrays; merge into one list.
+                      data = []
+                      for chunk in out.split("]["):
+                          chunk = chunk.strip()
+                          if not chunk:
+                              continue
+                          if not chunk.startswith("["):
+                              chunk = "[" + chunk
+                          if not chunk.endswith("]"):
+                              chunk = chunk + "]"
+                          data.extend(json.loads(chunk))
+                  else:
+                      out = subprocess.check_output(
+                          ["gh", "api", path],
+                          stderr=subprocess.DEVNULL, text=True,
+                          env={**os.environ, "GH_TOKEN": token})
+                      data = json.loads(out)
+                  with open(os.path.join(dest_dir, fname), "w", encoding="utf-8") as f:
+                      json.dump(data, f, ensure_ascii=False, indent=2)
+                  return True
+              except subprocess.CalledProcessError as e:
+                  # 404 = absent, 403 = no permission; both are expected, skip.
+                  print(f"  [skip] {path}: {e.returncode}")
+                  return False
+              except Exception as e:
+                  print(f"  [skip] {path}: {e}")
+                  return False
+
+          for repo_dir in sorted(repo_dirs):
+              repo = os.path.basename(repo_dir)
+              sdir = os.path.join(repo_dir, "settings")
+              print(f"[settings] {org}/{repo}")
+
+              # 1) Repository metadata (default branch, topics, flags, visibility).
+              api(f"repos/{org}/{repo}", sdir, "repo.json")
+
+              # 2) Branches (with protected flag), then legacy per-branch protection.
+              if api(f"repos/{org}/{repo}/branches?per_page=100", sdir, "branches.json"):
+                  try:
+                      with open(os.path.join(sdir, "branches.json"), encoding="utf-8") as f:
+                          branches = json.load(f)
+                      for br in branches:
+                          bname = br.get("name", "")
+                          if not bname:
+                              continue
+                          safe = bname.replace("/", "_")
+                          api(f"repos/{org}/{repo}/branches/{urllib.parse.quote(bname, safe='')}/protection",
+                              os.path.join(sdir, "branch_protection"),
+                              f"{safe}.json")
+                  except Exception as e:
+                      print(f"  [warn] {repo}: could not read branch protection: {e}")
+
+              # 3) Repository rulesets (modern branch/tag protection, incl. org-inherited).
+              api(f"repos/{org}/{repo}/rulesets?per_page=100", sdir, "rulesets.json")
+
+              # 4) Deployment environments + protection rules.
+              if api(f"repos/{org}/{repo}/environments?per_page=100", sdir, "environments.json"):
+                  # Pull each environment's full detail + branch policies + secrets/vars metadata.
+                  try:
+                      with open(os.path.join(sdir, "environments.json"), encoding="utf-8") as f:
+                          env_block = json.load(f)
+                      envs = env_block.get("environments", []) if isinstance(env_block, dict) else env_block
+                      for env_item in envs:
+                          ename = env_item.get("name", "")
+                          if not ename:
+                              continue
+                          eq = urllib.parse.quote(ename, safe="")
+                          api(f"repos/{org}/{repo}/environments/{eq}",
+                              os.path.join(sdir, "environments", eq), "detail.json")
+                          # Secret metadata (names only; values never returned).
+                          api(f"repos/{org}/{repo}/environments/{eq}/secrets?per_page=100",
+                              os.path.join(sdir, "environments", eq), "secrets.json")
+                          # Environment variables (names + values are readable).
+                          api(f"repos/{org}/{repo}/environments/{eq}/variables?per_page=100",
+                              os.path.join(sdir, "environments", eq), "variables.json")
+                  except Exception as e:
+                      print(f"  [warn] {repo}: could not expand environments: {e}")
+
+              # 5) Webhooks (URL/events/active; secret value never returned).
+              api(f"repos/{org}/{repo}/hooks?per_page=100", sdir, "webhooks.json")
+
+              # 6) Deploy keys.
+              api(f"repos/{org}/{repo}/keys?per_page=100", sdir, "deploy_keys.json")
+
+              # 7) Direct collaborators + permission level (all roles, paginated).
+              api(f"repos/{org}/{repo}/collaborators?per_page=100", sdir, "collaborators.json", paginate=True)
+
+              # 8) Teams granted access (org-owned repos).
+              api(f"repos/{org}/{repo}/teams?per_page=100", sdir, "teams.json", paginate=True)
+
+              # 9) Actions permissions / allowed actions settings.
+              api(f"repos/{org}/{repo}/actions/permissions", sdir, "actions_permissions.json")
+              api(f"repos/{org}/{repo}/actions/permissions/workflow", sdir, "actions_workflow_permissions.json")
+
+              # 10) Repository-level Actions variables (names + values).
+              api(f"repos/{org}/{repo}/actions/variables?per_page=100", sdir, "variables.json")
+
+          # -----------------------------------------------------------------
+          # Organization-level snapshot (separate _organization/ folder).
+          # Best-effort; most org admin endpoints need owner/admin scope and
+          # will 403 without it — that is logged and skipped, not fatal.
+          # -----------------------------------------------------------------
+          org_dir = os.path.join(root, "_organization")
+          print(f"[settings] org-level {org}")
+          api(f"orgs/{org}", org_dir, "org.json")
+          api(f"orgs/{org}/hooks?per_page=100", org_dir, "org_webhooks.json")
+          api(f"orgs/{org}/teams?per_page=100", org_dir, "teams.json", paginate=True)
+          api(f"orgs/{org}/rulesets?per_page=100", org_dir, "rulesets.json")
+          # Org Actions variables (names + values readable); secrets = names only.
+          api(f"orgs/{org}/actions/variables?per_page=100", org_dir, "variables.json")
+          api(f"orgs/{org}/actions/secrets?per_page=100", org_dir, "secrets.json")
+
+          print("--- settings snapshot done ---")
+          PY
+
       - name: Package one tar.gz per repository
         id: pack
         env:
@@ -261,20 +438,25 @@ jobs:
               shallow = (os.path.exists(os.path.join(git_dir, ".git", "shallow"))
                          or os.path.exists(os.path.join(git_dir, "shallow")))
               git_mode = "shallow" if shallow else "full"
-              print(f"packed {repo} -> {asset} ({size_mb} MB, git={git_mode})")
+              # _organization/ holds org-level settings, not a code repository.
+              kind = "org_settings" if repo == "_organization" else "repo"
+              print(f"packed {repo} -> {asset} ({size_mb} MB, git={git_mode}, kind={kind})")
               repos.append({
                   "name": repo,
                   "asset": asset,
                   "size_mb": size_mb,
                   "git_mode": git_mode,
+                  "kind": kind,
               })
 
           with open("./repos.json", "w", encoding="utf-8") as f:
               json.dump(repos, f, ensure_ascii=False)
-          print(f"repo_total={len(repos)}")
+          # repo_total counts actual code repositories only, not the org-settings bundle.
+          repo_total = sum(1 for r in repos if r.get("kind") == "repo")
+          print(f"repo_total={repo_total}")
           PY
           echo "repos_json=$(cat ./repos.json)" >> "$GITHUB_OUTPUT"
-          echo "repo_total=$(python3 -c 'import json;print(len(json.load(open("./repos.json"))))')" >> "$GITHUB_OUTPUT"
+          echo "repo_total=$(python3 -c 'import json;print(sum(1 for r in json.load(open("./repos.json")) if r.get("kind")=="repo"))')" >> "$GITHUB_OUTPUT"
           ls -lh ./packages
 
       # Guard: abort the release/manifest steps if nothing was packaged.
