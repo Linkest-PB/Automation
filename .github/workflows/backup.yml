@@ -1,0 +1,536 @@
+# =============================================================================
+# Linkest Foundation — Kernel Disaster Recovery Backup
+# Repo: Linkest-PB/Automation (public)
+#
+# Runs daily at 02:00 UTC. Fully enumerates every repository in Linkest-FDT
+# (public + private), backs up code AND metadata (issues, PRs, discussions,
+# releases + assets, wiki, labels, milestones, attachments), then produces:
+#   1. One GitHub Release per run (tag v<UTC timestamp>) with one .tar.gz per repo
+#   2. Private internal manifest.json pushed to Linkest-PB/Backup
+#   3. Public summary manifest.json pushed to Linkest-PB/Website
+#   4. Retention: keep the latest 3 releases, delete older ones
+#
+# Git strategy (per repo, automatic):
+#   - Full mirror clone kept when history <= GIT_FULL_MAX_MB (default 500 MB,
+#     override via repo variable GIT_FULL_MAX_MB).
+#   - If history exceeds the threshold, fall back to a --depth 1 shallow snapshot
+#     (current code only, no history). Metadata (issues/PRs/discussions/releases/
+#     wiki) is ALWAYS backed up in full regardless of git mode.
+#   - Each repo entry in the internal manifest carries git_mode: "full" | "shallow".
+#
+# Required repository secrets (configure in Automation repo Settings → Secrets):
+#   BACKUP_TOKEN   Fine-grained PAT. Permissions:
+#                    - Read access to ALL Linkest-FDT repos (incl. private):
+#                      Contents, Issues, Pull requests, Discussions,
+#                      Releases, Metadata (labels/milestones), Wiki
+#                    - Write access to Linkest-PB/Backup: Contents, Releases
+#                    - Write access to Linkest-PB/Website: Contents
+#   BACKUP_TARGET_ORG   = Linkest-FDT          (source org to enumerate)
+#   BACKUP_ORG         = Linkest-PB           (dest org)
+#   BACKUP_PRIVATE_REPO = Backup              (private repo holding internal manifest)
+#   BACKUP_PUBLIC_REPO  = Website            (public repo holding summary manifest)
+#
+# Optional:
+#   GIT_FULL_MAX_MB    repo variable, default 500 (full-history size ceiling)
+#   FAILURE_WEBHOOK    optional Slack/Discord/Teams incoming webhook for alerts
+# =============================================================================
+
+name: Kernel Daily Backup
+
+on:
+  schedule:
+    - cron: "0 2 * * *"   # 02:00 UTC daily
+  workflow_dispatch:      # allow manual trigger for testing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-backup
+  cancel-in-progress: false
+
+env:
+  TARGET_ORG: ${{ secrets.BACKUP_TARGET_ORG || 'Linkest-FDT' }}
+  DEST_ORG: ${{ secrets.BACKUP_ORG || 'Linkest-PB' }}
+  PRIVATE_REPO: ${{ secrets.BACKUP_PRIVATE_REPO || 'Backup' }}
+  PUBLIC_REPO: ${{ secrets.BACKUP_PUBLIC_REPO || 'Website' }}
+  RETENTION: "3"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # Surface a clear failure marker so alerting can react on failure.
+    outputs:
+      repo_total: ${{ steps.pack.outputs.repo_total }}
+      snapshot_tag: ${{ steps.stamp.outputs.tag }}
+    steps:
+      - name: Checkout Automation repo (for scripts)
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install github-backup tool
+        run: |
+          pip install --upgrade pip
+          # Pin to a known release; CLI flags used below are valid in 0.58.x.
+          pip install "github-backup==0.58.0"
+
+      - name: Install GitHub CLI
+        run: |
+          sudo mkdir -p -m 755 /etc/apt/keyrings
+          curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | \
+            sudo dd of=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | \
+            sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y gh
+
+      - name: Authenticate gh CLI with backup PAT
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: echo "${BACKUP_TOKEN}" | gh auth login --with-token
+
+      - name: Snapshot timestamp
+        id: stamp
+        run: |
+          TS="$(date -u +%Y%m%dT%H%M%SZ)"
+          echo "tag=v${TS}" >> "$GITHUB_OUTPUT"
+          echo "generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------------
+      # Metadata backup via github-backup.
+      # NOTE: we deliberately do NOT pass --repositories here. Code (git) is cloned
+      # in a later step per-repo so we can decide full-history vs shallow per repo.
+      # Metadata below is always full.
+      #
+      # Flag reference (github-backup 0.58.0):
+      #   -f / --token-fine  : fine-grained PAT (preferred over classic -t)
+      #   -O / --organization: target is an organization
+      #   -P / --private     : include private repos (requires PAT)
+      #   --all              : issues, comments, events, pulls, reviews, commits,
+      #                        labels, milestones, discussions, wiki
+      #   --releases         : release information (REQUIRED for --assets)
+      #   --assets           : download release assets/binaries (needs --releases)
+      #   --attachments      : download attachments from issues/PRs/discussions
+      # -----------------------------------------------------------------------
+      - name: Run full organization metadata backup
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./raw
+          github-backup "${TARGET_ORG}" \
+            -f "${BACKUP_TOKEN}" \
+            -O \
+            -P \
+            --all \
+            --releases \
+            --assets \
+            --attachments \
+            -o ./raw \
+            -l info
+          echo "--- raw tree (metadata) ---"
+          find ./raw -maxdepth 2 -type d | sort
+
+      # -----------------------------------------------------------------------
+      # Per-repo git strategy:
+      #   - Full mirror clone when the repo's git history stays under
+      #     GIT_FULL_MAX_MB (default 500 MB) -> recoverable to any commit.
+      #   - If a full mirror would exceed the threshold, replace it with a
+      #     --depth 1 shallow snapshot (current code only, no history).
+      #   - Metadata (issues/PRs/discussions/releases/wiki) is unaffected and
+      #     stays full in either case.
+      # The PAT is passed to git via an http.extraHeader Authorization bearer so
+      # it never gets baked into the remote URL or .git/config.
+      # -----------------------------------------------------------------------
+      - name: Clone git per-repo (full history, shallow fallback if too large)
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+          GIT_FULL_MAX_MB: ${{ vars.GIT_FULL_MAX_MB || '500' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess, shutil, glob, base64
+
+          token = os.environ["BACKUP_TOKEN"]
+          org = os.environ["TARGET_ORG"]
+          max_mb = float(os.environ["GIT_FULL_MAX_MB"])
+
+          # Authorization header reused for every git remote operation.
+          auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+          extra_header = f"Authorization: Basic {auth}"
+
+          # Enumerate real repos via the GitHub API so we never clone helper
+          # folders (stars/, watchers/, etc.) that github-backup may create.
+          listing = subprocess.check_output(
+              ["gh", "api", f"orgs/{org}/repos?per_page=100&type=all",
+               "--jq", ".[].name"], text=True, env={**os.environ, "GH_TOKEN": token})
+          repo_names = {n.strip() for n in listing.splitlines() if n.strip()}
+
+          # github-backup places repos under ./raw/repositories/<repo>;
+          # fall back to ./raw directly if that layout differs.
+          root = "./raw/repositories"
+          if not os.path.isdir(root):
+              root = "./raw"
+          repo_dirs = [d for d in glob.glob(os.path.join(root, "*"))
+                       if os.path.isdir(d) and os.path.basename(d) in repo_names]
+
+          def git(*args, check=True):
+              return subprocess.run(
+                  ["git", "-c", f"http.extraHeader={extra_header}", *args],
+                  capture_output=True, text=True, check=check)
+
+          for repo_dir in repo_dirs:
+              repo = os.path.basename(repo_dir)
+              git_dest = os.path.join(repo_dir, "repository")
+              if os.path.exists(git_dest):
+                  continue
+              # Host-only URL; credentials travel via the extra header, not here.
+              url = f"https://github.com/{org}/{repo}.git"
+
+              # 1) Try a full mirror clone into a temp dir.
+              tmp = git_dest + ".tmp"
+              if os.path.exists(tmp):
+                  shutil.rmtree(tmp)
+              print(f"[git] {repo}: attempting full mirror clone ...")
+              ok = git("clone", "--mirror", url, tmp, check=False).returncode == 0
+
+              def dir_mb(p):
+                  total = 0
+                  for root_, _, files in os.walk(p):
+                      for f in files:
+                          try:
+                              total += os.path.getsize(os.path.join(root_, f))
+                          except OSError:
+                              pass
+                  return total / 1024 / 1024
+
+              # 2) Size check -> keep full, or fall back to shallow.
+              if ok:
+                  size_mb = dir_mb(tmp)
+                  if size_mb <= max_mb:
+                      os.rename(tmp, git_dest)
+                      print(f"[git] {repo}: FULL history kept ({size_mb:.2f} MB)")
+                      continue
+                  print(f"[git] {repo}: history {size_mb:.2f} MB exceeds {max_mb:.0f} MB -> shallow snapshot")
+                  shutil.rmtree(tmp)
+
+              # 3) Shallow fallback: current code only, no history.
+              if os.path.exists(git_dest):
+                  shutil.rmtree(git_dest)
+              git("clone", "--depth", "1", url, git_dest)
+              print(f"[git] {repo}: SHALLOW snapshot (depth=1, no history)")
+          PY
+
+      - name: Package one tar.gz per repository
+        id: pack
+        env:
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./packages
+          python3 - <<'PY'
+          import os, json, glob, tarfile
+
+          src_root = "./raw/repositories"
+          if not os.path.isdir(src_root):
+              # github-backup may place repos directly under ./raw
+              src_root = "./raw"
+          repos = []
+          for repo_dir in sorted(glob.glob(os.path.join(src_root, "*"))):
+              if not os.path.isdir(repo_dir):
+                  continue
+              repo = os.path.basename(repo_dir)
+              safe = repo.replace("/", "_").replace(" ", "_")
+              asset = f"{safe}.tar.gz"
+              out = os.path.join("./packages", asset)
+              with tarfile.open(out, "w:gz") as tar:
+                  tar.add(repo_dir, arcname=repo)
+              size_bytes = os.path.getsize(out)
+              size_mb = round(size_bytes / 1024 / 1024, 2)
+              # detect git mode: shallow clone carries a shallow marker
+              git_dir = os.path.join(repo_dir, "repository")
+              shallow = (os.path.exists(os.path.join(git_dir, ".git", "shallow"))
+                         or os.path.exists(os.path.join(git_dir, "shallow")))
+              git_mode = "shallow" if shallow else "full"
+              print(f"packed {repo} -> {asset} ({size_mb} MB, git={git_mode})")
+              repos.append({
+                  "name": repo,
+                  "asset": asset,
+                  "size_mb": size_mb,
+                  "git_mode": git_mode,
+              })
+
+          with open("./repos.json", "w", encoding="utf-8") as f:
+              json.dump(repos, f, ensure_ascii=False)
+          print(f"repo_total={len(repos)}")
+          PY
+          echo "repos_json=$(cat ./repos.json)" >> "$GITHUB_OUTPUT"
+          echo "repo_total=$(python3 -c 'import json;print(len(json.load(open("./repos.json"))))')" >> "$GITHUB_OUTPUT"
+          ls -lh ./packages
+
+      # Guard: abort the release/manifest steps if nothing was packaged.
+      - name: Verify at least one repository was packaged
+        env:
+          REPO_TOTAL: ${{ steps.pack.outputs.repo_total }}
+        run: |
+          set -euo pipefail
+          if [ "${REPO_TOTAL}" -lt 1 ]; then
+            echo "::error::No repositories were packaged; aborting before publishing."
+            exit 1
+          fi
+
+      - name: Create Release and upload per-repo assets
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+        run: |
+          set -euo pipefail
+          gh release create "${TS_TAG}" \
+            --repo "${DEST_ORG}/${PRIVATE_REPO}" \
+            --title "Kernel Backup ${TS_TAG}" \
+            --notes "Full organization snapshot of ${TARGET_ORG} at ${GEN_AT}. One tar.gz per repository (code + issues + PRs + discussions + releases + wiki)." \
+            ./packages/*.tar.gz
+
+      - name: Build internal manifest (private Backup repo)
+        env:
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
+          REPOS: ${{ steps.pack.outputs.repos_json }}
+          REPO_TOTAL: ${{ steps.pack.outputs.repo_total }}
+          RETENTION: ${{ env.RETENTION }}
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          tag = os.environ["TS_TAG"]
+          gen_at = os.environ["GEN_AT"]
+          repos = json.loads(os.environ["REPOS"])
+          retention = int(os.environ["RETENTION"])
+
+          manifest = {
+              "schema_version": 1,
+              "generated_at": gen_at,
+              "schedule": {
+                  "frequency": "daily",
+                  "cron": "0 2 * * *",
+                  "interval_hours": 24
+              },
+              "retention": retention,
+              "latest": {
+                  "versionId": tag,
+                  "release_tag": tag,
+                  "published_at": gen_at,
+                  "status": "success",
+                  "repositories": repos
+              },
+              "history": []
+          }
+
+          # Read existing history from Backup repo manifest (if present)
+          owner, repo = os.environ["DEST_ORG"], os.environ["PRIVATE_REPO"]
+          try:
+            out = subprocess.check_output(
+                ["gh", "api", f"repos/{owner}/{repo}/contents/manifest.json",
+                 "-H", "Accept: application/vnd.github.raw"],
+                stderr=subprocess.DEVNULL, text=True)
+            old = json.loads(out)
+            manifest["history"] = old.get("history", [])
+          except Exception:
+            pass
+
+          # Prepend current run, keep newest `retention` entries.
+          # NOTE: release_tag must be carried on every history entry so the
+          # Worker can locate the Release for an OLD snapshot independently of
+          # the current latest (versionId and release_tag may diverge later).
+          manifest["history"].insert(0, {
+              "versionId": tag,
+              "release_tag": tag,
+              "published_at": gen_at,
+              "status": "success",
+              "repo_total": len(repos),
+              "repositories": repos
+          })
+          manifest["history"] = manifest["history"][:retention]
+
+          os.makedirs("./private-manifest", exist_ok=True)
+          with open("./private-manifest/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          print("=== internal manifest ===")
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Build public summary manifest (Website repo)
+        env:
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
+          REPO_TOTAL: ${{ steps.pack.outputs.repo_total }}
+          RETENTION: ${{ env.RETENTION }}
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PUBLIC_REPO: ${{ env.PUBLIC_REPO }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          tag = os.environ["TS_TAG"]
+          gen_at = os.environ["GEN_AT"]
+          repo_total = int(os.environ["REPO_TOTAL"])
+          retention = int(os.environ["RETENTION"])
+
+          summary = {
+              "schema_version": 1,
+              "generated_at": gen_at,
+              "schedule": {
+                  "frequency": "daily",
+                  "cron": "0 2 * * *",
+                  "interval_hours": 24
+              },
+              "backup": {
+                  "latest_at": gen_at,
+                  "repo_total": repo_total,
+                  "status": "success",
+                  "retention": retention
+              },
+              "history_tail": []
+          }
+
+          owner, repo = os.environ["DEST_ORG"], os.environ["PUBLIC_REPO"]
+          try:
+            out = subprocess.check_output(
+                ["gh", "api", f"repos/{owner}/{repo}/contents/manifest.json",
+                 "-H", "Accept: application/vnd.github.raw"],
+                stderr=subprocess.DEVNULL, text=True)
+            old = json.loads(out)
+            summary["history_tail"] = old.get("history_tail", [])
+          except Exception:
+            pass
+
+          summary["history_tail"].insert(0, {
+              "versionId": tag,
+              "finished_at": gen_at,
+              "status": "success"
+          })
+          summary["history_tail"] = summary["history_tail"][:retention]
+
+          os.makedirs("./public-manifest", exist_ok=True)
+          with open("./public-manifest/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(summary, f, ensure_ascii=False, indent=2)
+          print("=== public summary ===")
+          print(json.dumps(summary, ensure_ascii=False, indent=2))
+          PY
+
+      # -----------------------------------------------------------------------
+      # Push manifests. Use gh's authenticated credential helper instead of
+      # embedding the token in the clone URL, so it never lands in .git/config.
+      # -----------------------------------------------------------------------
+      - name: Push internal manifest to Backup (private)
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "kernel-bot"
+          git config --global user.email "kernel@linkest.org"
+          # Register gh as the git credential helper; no token in the URL.
+          gh auth setup-git
+          tmp="$(mktemp -d)"
+          git clone "https://github.com/${DEST_ORG}/${PRIVATE_REPO}.git" "$tmp"
+          cp ./private-manifest/manifest.json "$tmp/manifest.json"
+          cd "$tmp"
+          git add manifest.json
+          git commit -m "chore(manifest): internal snapshot ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
+          git push origin HEAD
+          cd -
+
+      - name: Push public summary manifest to Website
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PUBLIC_REPO: ${{ env.PUBLIC_REPO }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "kernel-bot"
+          git config --global user.email "kernel@linkest.org"
+          gh auth setup-git
+          tmp="$(mktemp -d)"
+          git clone "https://github.com/${DEST_ORG}/${PUBLIC_REPO}.git" "$tmp"
+          cp ./public-manifest/manifest.json "$tmp/manifest.json"
+          cd "$tmp"
+          git add manifest.json
+          git commit -m "chore(manifest): public summary ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
+          git push origin HEAD
+          cd -
+
+      - name: Prune releases beyond retention (keep newest 3)
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          RETENTION: ${{ env.RETENTION }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          owner, repo = os.environ["DEST_ORG"], os.environ["PRIVATE_REPO"]
+          retention = int(os.environ["RETENTION"])
+          data = subprocess.check_output(
+              ["gh", "release", "list", "--repo", f"{owner}/{repo}",
+               "--limit", "100", "--json", "tagName", "publishedAt"],
+              text=True)
+          releases = json.loads(data)
+          # sort newest first by publishedAt
+          releases.sort(key=lambda r: r["publishedAt"], reverse=True)
+          old = releases[retention:]
+          for r in old:
+              print("pruning", r["tagName"])
+              subprocess.run(["gh", "release", "delete", r["tagName"],
+                              "--repo", f"{owner}/{repo}", "--yes"], check=False)
+          PY
+
+      # Optional failure alert: fires only when the job fails. Configure
+      # FAILURE_WEBHOOK (Slack/Discord/Teams incoming webhook) to enable.
+      - name: Notify on failure
+        if: failure()
+        env:
+          FAILURE_WEBHOOK: ${{ secrets.FAILURE_WEBHOOK }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FAILURE_WEBHOOK:-}" ]; then
+            echo "FAILURE_WEBHOOK not set; skipping failure alert."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import os, json, urllib.request
+          url = os.environ["FAILURE_WEBHOOK"]
+          payload = {
+              "text": (
+                  "⚠️ Kernel Daily Backup FAILED\n"
+                  f"Repo: {os.environ['REPO']}\n"
+                  f"Run: {os.environ['RUN_URL']}"
+              )
+          }
+          req = urllib.request.Request(
+              url, data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"})
+          try:
+              urllib.request.urlopen(req, timeout=10)
+          except Exception as e:
+              print("Alert delivery failed:", e)
+          PY
