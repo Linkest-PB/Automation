@@ -119,6 +119,15 @@ jobs:
       #   --releases         : release information (REQUIRED for --assets)
       #   --assets           : download release assets/binaries (needs --releases)
       #   --attachments      : download attachments from issues/PRs/discussions
+      #
+      # WHY THE WRAPPER: --all also triggers backup_account(), which pulls account
+      # social endpoints (starred / watched / followers / following). GitHub has
+      # deprecated /users/{user}/subscriptions (watched); it now returns an empty
+      # body / HTTP 204, and github-backup 0.58.0 treats any non-200 as fatal.
+      # These account-level lists are irrelevant to an org snapshot, so we replay
+      # the CLI flow ourselves: repo metadata (issues/PRs/labels/hooks/milestones/
+      # releases/assets/wiki) still runs in full, and only backup_account() is
+      # wrapped in try/except so a 204/403 from a deprecated endpoint is skipped.
       # -----------------------------------------------------------------------
       - name: Run full organization metadata backup
         env:
@@ -127,16 +136,62 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ./raw
-          github-backup "${TARGET_ORG}" \
-            -t "${BACKUP_TOKEN}" \
-            -O \
-            -P \
-            --all \
-            --releases \
-            --assets \
-            --attachments \
-            -o ./raw \
-            -l info
+          python3 - <<'PY'
+          import os, sys, logging
+          import github_backup.github_backup as gb
+
+          # Replay the CLI argument parsing with the same flags we would pass.
+          argv = [
+              os.environ["TARGET_ORG"],
+              "-t", os.environ["BACKUP_TOKEN"],
+              "-O", "-P",
+              "--all", "--releases", "--assets", "--attachments",
+              "-o", "./raw", "-l", "info",
+          ]
+          args = gb.parse_args(argv)
+
+          # Mirror cli.py: auth warning, output dir, log level, lfs check.
+          if args.private and not gb.get_auth(args):
+              gb.logger.warning(
+                  "The --private flag has no effect without authentication. "
+                  "Use -t/--token, -f/--token-fine, or -u/--username to authenticate."
+              )
+
+          output_directory = os.path.realpath(args.output_directory)
+          if not os.path.isdir(output_directory):
+              gb.logger.info("Create output directory {0}".format(output_directory))
+              gb.mkdir_p(output_directory)
+
+          if args.lfs_clone:
+              gb.check_git_lfs_install()
+
+          if args.log_level:
+              log_level = logging.getLevelName(args.log_level.upper())
+              if isinstance(log_level, int):
+                  gb.logger.root.setLevel(log_level)
+
+          gb.logger.info("Backing up user {0} to {1}".format(args.user, output_directory))
+          authenticated_user = gb.get_authenticated_user(args)
+          repositories = gb.retrieve_repositories(args, authenticated_user)
+          repositories = gb.filter_repositories(args, repositories)
+
+          # Full repo metadata: issues, comments, events, pulls, reviews, commits,
+          # labels, hooks, milestones, releases + assets, wiki. This is the part
+          # that matters and must not be skipped.
+          gb.backup_repositories(args, output_directory, repositories)
+
+          # Account social endpoints (starred/watched/followers/following) are not
+          # needed for an org snapshot. GitHub deprecated watched/subscriptions;
+          # a 204/403 there must not abort the run.
+          try:
+              gb.backup_account(args, output_directory)
+          except Exception as e:
+              msg = str(e)
+              if "204" in msg or "403" in msg or "No Content" in msg:
+                  gb.logger.warning("Skipping account social data (deprecated/empty endpoint): %s", msg)
+              else:
+                  raise
+          PY
           echo "--- raw tree (metadata) ---"
           find ./raw -maxdepth 2 -type d | sort
 
