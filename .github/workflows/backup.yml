@@ -19,10 +19,10 @@
 #   - Each repo entry in the internal manifest carries git_mode: "full" | "shallow".
 #
 # Required repository secrets (configure in Automation repo Settings → Secrets):
-#   BACKUP_TOKEN   Fine-grained PAT. Permissions:
-#                    - Read access to ALL Linkest-FDT repos (incl. private):
-#                      Contents, Issues, Pull requests, Discussions,
-#                      Releases, Metadata (labels/milestones), Wiki
+#   BACKUP_TOKEN   Classic PAT (ghp_...). Required scopes:
+#                    - read:org  (enumerate the source org; required by gh auth login)
+#                    - repo      (private repos, Issues, PRs, Releases, write assets)
+#                    - read:repo_hook (read webhooks; optional if skipping hooks)
 #                    - Write access to Linkest-PB/Backup: Contents, Releases
 #                    - Write access to Linkest-PB/Website: Contents
 #   BACKUP_TARGET_ORG   = Linkest-FDT          (source org to enumerate)
@@ -110,7 +110,8 @@ jobs:
       # Metadata below is always full.
       #
       # Flag reference (github-backup 0.58.0):
-      #   -f / --token-fine  : fine-grained PAT (preferred over classic -t)
+      #   -t / --token        : classic PAT (ghp_...)  <- used here
+      #   -f / --token-fine   : fine-grained PAT (github_pat_...); do NOT mix with -t
       #   -O / --organization: target is an organization
       #   -P / --private     : include private repos (requires PAT)
       #   --all              : issues, comments, events, pulls, reviews, commits,
@@ -127,7 +128,7 @@ jobs:
           set -euo pipefail
           mkdir -p ./raw
           github-backup "${TARGET_ORG}" \
-            -f "${BACKUP_TOKEN}" \
+            -t "${BACKUP_TOKEN}" \
             -O \
             -P \
             --all \
