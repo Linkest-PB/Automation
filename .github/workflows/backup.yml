@@ -19,20 +19,19 @@
 #   - Each repo entry in the internal manifest carries git_mode: "full" | "shallow".
 #
 # Required repository secrets (configure in Automation repo Settings → Secrets):
-#   BACKUP_TOKEN   Classic PAT (ghp_...). Required scopes:
-#                    - read:org  (enumerate the source org; required by gh auth login)
-#                    - repo      (private repos, Issues, PRs, Releases, write assets)
-#                    - read:repo_hook (read webhooks; optional if skipping hooks)
-#                    - Write access to Linkest-PB/Backup: Contents, Releases
-#                    - Write access to Linkest-PB/Website: Contents
+#   BACKUP_TOKEN   A PAT (classic ghp_... or fine-grained). The preflight only
+#                  checks that it still authenticates (not expired/revoked);
+#                  scope/permission level is the operator's choice — grant
+#                  whatever can read the source org and write the dest repos.
 #   BACKUP_TARGET_ORG   = Linkest-FDT          (source org to enumerate)
 #   BACKUP_ORG         = Linkest-PB           (dest org)
 #   BACKUP_PRIVATE_REPO = Backup              (private repo holding internal manifest)
 #   BACKUP_PUBLIC_REPO  = Website            (public repo holding summary manifest)
+#   BACKUP_RETENTION   = integer, max number of releases to keep (default 3).
+#                       When unset or non-numeric, falls back to 3.
 #
 # Optional:
 #   GIT_FULL_MAX_MB    repo variable, default 500 (full-history size ceiling)
-#   FAILURE_WEBHOOK    optional Slack/Discord/Teams incoming webhook for alerts
 # =============================================================================
 
 name: Kernel Daily Backup
@@ -54,7 +53,8 @@ env:
   DEST_ORG: ${{ secrets.BACKUP_ORG || 'Linkest-PB' }}
   PRIVATE_REPO: ${{ secrets.BACKUP_PRIVATE_REPO || 'Backup' }}
   PUBLIC_REPO: ${{ secrets.BACKUP_PUBLIC_REPO || 'Website' }}
-  RETENTION: "3"
+  # Max releases to keep. Configurable via secret BACKUP_RETENTION; default 3.
+  RETENTION: ${{ secrets.BACKUP_RETENTION || '3' }}
   PYTHON_VERSION: "3.12"
 
 jobs:
@@ -95,6 +95,51 @@ jobs:
         env:
           BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
         run: echo "${BACKUP_TOKEN}" | gh auth login --with-token
+
+      # -----------------------------------------------------------------------
+      # Token validity preflight. ONLY checks that the token still authenticates
+      # (401 = expired / revoked / malformed). We deliberately do NOT verify
+      # scopes or org access here: whatever permission level you grant (admin,
+      # repo, read-only, ...) is yours to choose. If a later step lacks a
+      # required permission, it fails on its own with the real API error.
+      # -----------------------------------------------------------------------
+      - name: Validate backup token (expired / revoked check only)
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, json, subprocess, sys
+
+          token = os.environ["BACKUP_TOKEN"]
+
+          if not token:
+              print("::error::BACKUP_TOKEN secret is empty. Set a valid PAT in repo Secrets.")
+              sys.exit(1)
+
+          # Who am I? A 401 means the token is expired, revoked, or malformed.
+          # We do not inspect scopes or org access; those are the operator's
+          # choice and any real permission gap surfaces later at the step that
+          # needs it.
+          try:
+              who = subprocess.check_output(
+                  ["gh", "api", "user"],
+                  stderr=subprocess.PIPE, text=True,
+                  env={**os.environ, "GH_TOKEN": token})
+              me = json.loads(who)
+              print(f"[token] authenticated as: {me.get('login')}")
+          except subprocess.CalledProcessError as e:
+              err = (e.stderr or "").strip()
+              if "401" in err:
+                  print("::error::BACKUP_TOKEN is invalid or expired (401 Unauthorized). "
+                        "The token may have been revoked, expired, or copied incorrectly. "
+                        "Generate a fresh token and update the BACKUP_TOKEN secret.")
+              else:
+                  print(f"::error::BACKUP_TOKEN auth check failed: {err}")
+              sys.exit(1)
+
+          print("[token] preflight OK (authentication only; scopes not checked)")
+          PY
 
       - name: Snapshot timestamp
         id: stamp
@@ -526,22 +571,12 @@ jobs:
             exit 1
           fi
 
-      - name: Create Release and upload per-repo assets
-        env:
-          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
-          DEST_ORG: ${{ env.DEST_ORG }}
-          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
-          TS_TAG: ${{ steps.stamp.outputs.tag }}
-          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
-          TARGET_ORG: ${{ env.TARGET_ORG }}
-        run: |
-          set -euo pipefail
-          gh release create "${TS_TAG}" \
-            --repo "${DEST_ORG}/${PRIVATE_REPO}" \
-            --title "Kernel Backup ${TS_TAG}" \
-            --notes "Full organization snapshot of ${TARGET_ORG} at ${GEN_AT}. One tar.gz per repository (code + issues + PRs + discussions + releases + wiki)." \
-            ./packages/*.tar.gz
-
+      # -----------------------------------------------------------------------
+      # Order matters: GitHub refuses to create a Release (422 "Repository is
+      # empty") on a repo that has zero commits. So we must push the internal
+      # manifest FIRST (giving the Backup repo its first commit / non-empty
+      # state), and only then create the Release and upload the tar.gz assets.
+      # -----------------------------------------------------------------------
       - name: Build internal manifest (private Backup repo)
         env:
           TS_TAG: ${{ steps.stamp.outputs.tag }}
@@ -558,7 +593,14 @@ jobs:
           tag = os.environ["TS_TAG"]
           gen_at = os.environ["GEN_AT"]
           repos = json.loads(os.environ["REPOS"])
-          retention = int(os.environ["RETENTION"])
+          # Retention from secret BACKUP_RETENTION; fall back to 3 if invalid.
+          raw = (os.environ.get("RETENTION") or "3").strip()
+          try:
+              retention = int(raw)
+              if retention < 1:
+                  raise ValueError
+          except (ValueError, TypeError):
+              retention = 3
 
           manifest = {
               "schema_version": 1,
@@ -627,7 +669,14 @@ jobs:
           tag = os.environ["TS_TAG"]
           gen_at = os.environ["GEN_AT"]
           repo_total = int(os.environ["REPO_TOTAL"])
-          retention = int(os.environ["RETENTION"])
+          # Retention from secret BACKUP_RETENTION; fall back to 3 if invalid.
+          raw = (os.environ.get("RETENTION") or "3").strip()
+          try:
+              retention = int(raw)
+              if retention < 1:
+                  raise ValueError
+          except (ValueError, TypeError):
+              retention = 3
 
           summary = {
               "schema_version": 1,
@@ -687,12 +736,63 @@ jobs:
           # Register gh as the git credential helper; no token in the URL.
           gh auth setup-git
           tmp="$(mktemp -d)"
-          git clone "https://github.com/${DEST_ORG}/${PRIVATE_REPO}.git" "$tmp"
-          cp ./private-manifest/manifest.json "$tmp/manifest.json"
+          # An empty (zero-commit) repo clones fine but has no branch yet;
+          # `git clone` still works, we just need to guarantee a first commit
+          # so the repo leaves the empty state (Release creation needs it).
+          git clone "https://github.com/${DEST_ORG}/${PRIVATE_REPO}.git" "$tmp" || true
           cd "$tmp"
+          # If the clone produced an empty repo (no HEAD), seed a default branch.
+          if [ -z "$(git rev-parse --verify HEAD 2>/dev/null)" ]; then
+            git checkout -b main
+          fi
+          cp "$GITHUB_WORKSPACE/private-manifest/manifest.json" ./manifest.json
           git add manifest.json
           git commit -m "chore(manifest): internal snapshot ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
-          git push origin HEAD
+          git push -u origin HEAD
+          cd -
+
+      # Backup repo now has its first commit (non-empty), so Release creation
+      # is allowed. Create the Release and upload one tar.gz per repository.
+      - name: Create Release and upload per-repo assets
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+        run: |
+          set -euo pipefail
+          gh release create "${TS_TAG}" \
+            --repo "${DEST_ORG}/${PRIVATE_REPO}" \
+            --title "Kernel Backup ${TS_TAG}" \
+            --notes "Full organization snapshot of ${TARGET_ORG} at ${GEN_AT}. One tar.gz per repository (code + issues + PRs + discussions + releases + wiki)." \
+            ./packages/*.tar.gz
+
+      # Re-commit the internal manifest into the Backup repo's own git history
+      # after the Release exists, so the manifest lives in the repo history too
+      # and you can inspect whether every run actually committed and pushed
+      # (not just whether a Release was created).
+      - name: Commit internal manifest into Backup repo history
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "kernel-bot"
+          git config --global user.email "kernel@linkest.org"
+          gh auth setup-git
+          tmp="$(mktemp -d)"
+          git clone "https://github.com/${DEST_ORG}/${PRIVATE_REPO}.git" "$tmp" || true
+          cd "$tmp"
+          if [ -z "$(git rev-parse --verify HEAD 2>/dev/null)" ]; then
+            git checkout -b main
+          fi
+          cp "$GITHUB_WORKSPACE/private-manifest/manifest.json" ./manifest.json
+          git add manifest.json
+          git commit -m "chore(manifest): internal snapshot ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
+          git push -u origin HEAD
           cd -
 
       - name: Push public summary manifest to Website
@@ -706,15 +806,18 @@ jobs:
           git config --global user.email "kernel@linkest.org"
           gh auth setup-git
           tmp="$(mktemp -d)"
-          git clone "https://github.com/${DEST_ORG}/${PUBLIC_REPO}.git" "$tmp"
-          cp ./public-manifest/manifest.json "$tmp/manifest.json"
+          git clone "https://github.com/${DEST_ORG}/${PUBLIC_REPO}.git" "$tmp" || true
           cd "$tmp"
+          if [ -z "$(git rev-parse --verify HEAD 2>/dev/null)" ]; then
+            git checkout -b main
+          fi
+          cp "$GITHUB_WORKSPACE/public-manifest/manifest.json" ./manifest.json
           git add manifest.json
           git commit -m "chore(manifest): public summary ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
-          git push origin HEAD
+          git push -u origin HEAD
           cd -
 
-      - name: Prune releases beyond retention (keep newest 3)
+      - name: Prune releases beyond retention
         env:
           DEST_ORG: ${{ env.DEST_ORG }}
           PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
@@ -725,50 +828,32 @@ jobs:
           import json, os, subprocess
 
           owner, repo = os.environ["DEST_ORG"], os.environ["PRIVATE_REPO"]
-          retention = int(os.environ["RETENTION"])
+          # Retention comes from secret BACKUP_RETENTION; fall back to 3 if
+          # unset, blank, or non-numeric.
+          raw = (os.environ.get("RETENTION") or "3").strip()
+          try:
+              retention = int(raw)
+              if retention < 1:
+                  raise ValueError
+          except (ValueError, TypeError):
+              print(f"[retention] '{raw}' is not a positive integer; falling back to 3.")
+              retention = 3
+
           data = subprocess.check_output(
               ["gh", "release", "list", "--repo", f"{owner}/{repo}",
-               "--limit", "100", "--json", "tagName", "publishedAt"],
+               "--limit", "100", "--json", "tagName", "createdAt"],
               text=True)
           releases = json.loads(data)
-          # sort newest first by publishedAt
-          releases.sort(key=lambda r: r["publishedAt"], reverse=True)
+          # Only prune when there are strictly MORE than retention releases.
+          # At or below retention nothing is deleted so early snapshots survive.
+          if len(releases) <= retention:
+              print(f"releases={len(releases)} <= retention={retention}; nothing to prune.")
+              raise SystemExit(0)
+          # sort newest first by createdAt
+          releases.sort(key=lambda r: r["createdAt"], reverse=True)
           old = releases[retention:]
           for r in old:
               print("pruning", r["tagName"])
               subprocess.run(["gh", "release", "delete", r["tagName"],
                               "--repo", f"{owner}/{repo}", "--yes"], check=False)
-          PY
-
-      # Optional failure alert: fires only when the job fails. Configure
-      # FAILURE_WEBHOOK (Slack/Discord/Teams incoming webhook) to enable.
-      - name: Notify on failure
-        if: failure()
-        env:
-          FAILURE_WEBHOOK: ${{ secrets.FAILURE_WEBHOOK }}
-          REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          if [ -z "${FAILURE_WEBHOOK:-}" ]; then
-            echo "FAILURE_WEBHOOK not set; skipping failure alert."
-            exit 0
-          fi
-          python3 - <<'PY'
-          import os, json, urllib.request
-          url = os.environ["FAILURE_WEBHOOK"]
-          payload = {
-              "text": (
-                  "⚠️ Kernel Daily Backup FAILED\n"
-                  f"Repo: {os.environ['REPO']}\n"
-                  f"Run: {os.environ['RUN_URL']}"
-              )
-          }
-          req = urllib.request.Request(
-              url, data=json.dumps(payload).encode(),
-              headers={"Content-Type": "application/json"})
-          try:
-              urllib.request.urlopen(req, timeout=10)
-          except Exception as e:
-              print("Alert delivery failed:", e)
           PY
