@@ -839,9 +839,10 @@ jobs:
               print(f"[retention] '{raw}' is not a positive integer; falling back to 3.")
               retention = 3
 
+          # gh release list --json does not expose createdAt on every gh version,
+          # so read releases straight from the REST API (created_at, tag_name).
           data = subprocess.check_output(
-              ["gh", "release", "list", "--repo", f"{owner}/{repo}",
-               "--limit", "100", "--json", "tagName", "createdAt"],
+              ["gh", "api", f"repos/{owner}/{repo}/releases?per_page=100"],
               text=True)
           releases = json.loads(data)
           # Only prune when there are strictly MORE than retention releases.
@@ -849,11 +850,12 @@ jobs:
           if len(releases) <= retention:
               print(f"releases={len(releases)} <= retention={retention}; nothing to prune.")
               raise SystemExit(0)
-          # sort newest first by createdAt
-          releases.sort(key=lambda r: r["createdAt"], reverse=True)
+          # sort newest first by created_at
+          releases.sort(key=lambda r: r["created_at"], reverse=True)
           old = releases[retention:]
           for r in old:
-              print("pruning", r["tagName"])
-              subprocess.run(["gh", "release", "delete", r["tagName"],
+              tag = r["tag_name"]
+              print("pruning", tag)
+              subprocess.run(["gh", "release", "delete", tag,
                               "--repo", f"{owner}/{repo}", "--yes"], check=False)
           PY
